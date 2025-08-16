@@ -1,0 +1,455 @@
+zserge
+Dec 1 2011 at 10:49
+Writing a primitive and useless compiler
+9 min
+178K
+Compilers
+*
+I believe that every programmer should write his own compiler.
+
+For a long time, I myself believed that the creation of compilers was the lot of the elite, and a mere mortal programmer could not comprehend this science. I will try to prove that this is not so.
+
+In this post, we'll look at how you can write your own C-like language compiler in less than an hour with just 300 lines of code. As a bonus, this includes the code of the virtual machine, into the bytecode of which the source will be compiled.
+
+The compiler will be written in Python. I really love this language, but the code can be clumsy in places. If something is wrong, write in a PM.
+
+Yes, the compiler is quite brazenly based on Tiny-C.
+
+Grammar
+
+Before we begin, let's define what exactly our language will be able to do.
+It will be able to do very little:
+
+- the only data type is int
+- all variables are global. There are a total of 26 variables (a-z)
+- only "+" and "-"
+are supported from mathematical operations - the only comparison operator is "<"
+- from language constructs - conditional statements if, if/else, while, do/while
+
+All. No arrays, functions, structures. Here's what grammar our language gets:
+
+
+It's a grammar notation in the form of EBNF. This is what this record roughly means.
+
+A program is a single statement.
+Operators can be conditional (if.. else...), cyclic (while...), and simple operators (e.g., "a=2+3").
+Conditional and cyclic contain an expression-condition and a body (in the form of an operator). Regular operators end with a semicolon. You can group operators in curly brackets, then you get a compound operator.
+Expressions are either the sum or the assignment of a value to a variable.
+Here, the sum is a sequence of additions and subtractions of terms.
+A term is a number, variable, or expression in parentheses.
+Variables are characters from a to z. Numbers are a set of digits from 0 to 9.
+
+All these complexities are needed to tell the compiler exactly how to automatically analyze the source code. For example, if you come across the word "if", it means that the expression in parentheses follows, followed by the operator.
+<program> ::= <statement>
+<statement> ::= "if" <paren-expr> <statement> |
+                 "if" <paren-expr> <statement> "else" <statement> |
+                 "while" <paren-expr> <statement> |
+                 "do" <statement> "while" <paren-expr> |
+                 "{" { <statement> } "}" |
+                 <expr> ";" |
+                 ";"
+<paren-expr> ::= "(" <expr> ")"
+<expr> ::= <test> | <id> "=" <expr>
+<test> ::= <sum> | <sum> "<" <sum>
+<sum>  ::= <term> | <sum> "+" <term> | <sum> "-" <term>
+<term> ::= <id> | <int> | <paren-expr>
+<id>   ::= "a" | "b" | ... | "z"
+<int>  ::= <digit>, { <digit> }
+<digit> ::= "0" | "1" | ... | "9"
+
+
+Lexical analyzer
+
+The compiler receives a text file (source) as input. A lexical analyzer is needed to allocate tokens in this file. That is, the line "a = 3 + 42;" should be represented by the lexical analyzer in the form of "identifier: a", "operator =", "number 3", "operator +", "number 42", "symbol ;". The lexical analyzer works only with a sequence of letters, i.e. for it, the line "a b if =" also makes sense and is absolutely correct.
+
+So, our lexical analyzer should recognize the following tokens:
+
+- numbers
+- identifiers-variables
+- keywords: if, else, while, do
+- symbols +, -, <, =, {, }, (, ),;
+- end of the file
+
+This is what its source code looks like:
+
+
+In the next_tok() method, the analyzer receives the next token. The token type can be derived from the sym attribute, and its value (if it is a variable or a number) can be derived from the value attribute.
+
+The analyzer ignores spaces, checks whether the current character is a special character of the language, if not, checks whether it is a number or an identifier. That is, when it encounters the digit 1, the analyzer will continue to read the symbols until it encounters a non-numeric character. Identifiers are checked in the same way (there are letters instead of numbers).
+class Lexer:
+
+	NUM, ID, IF, ELSE, WHILE, DO, LBRA, RBRA, LPAR, RPAR, PLUS, MINUS, LESS, \
+	EQUAL, SEMICOLON, EOF = range(16)
+
+	#
+	SYMBOLS = { '{': LBRA, '}': RBRA, '=': EQUAL, ';': SEMICOLON, '(': LPAR,
+		')': RPAR, '+': PLUS, '-': MINUS, '<': LESS }
+
+	#
+	WORDS = { 'if': IF, 'else': ELSE, 'do': DO, 'while': WHILE }
+
+	#
+	ch = ' ' #
+
+	def error(self, msg):
+		print 'Lexer error: ', msg
+		sys.exit(1)
+
+	def getc(self):
+		self.ch = sys.stdin.read(1)
+
+	def next_tok(self):
+		self.value = None
+		self.sym = None
+		while self.sym == None:
+			if len(self.ch) == 0:
+				self.sym = Lexer.EOF
+			elif self.ch.isspace():
+				self.getc()
+			elif self.ch in Lexer.SYMBOLS:
+				self.sym = Lexer.SYMBOLS[self.ch]
+				self.getc()
+			elif self.ch.isdigit():
+				intval = 0
+				while self.ch.isdigit():
+					intval = intval * 10 + int(self.ch)
+					self.getc()
+				self.value = intval
+				self.sym = Lexer.NUM
+			elif self.ch.isalpha():
+				ident = ''
+				while self.ch.isalpha():
+					ident = ident + self.ch.lower()
+					self.getc()
+				if ident in Lexer.WORDS:
+					self.sym = Lexer.WORDS[ident]
+				elif len(ident) == 1:
+					self.sym = Lexer.ID
+					self.value = ord(ident) - ord('a')
+				else:
+					self.error('Unknown identifier: ' + ident)
+			else:
+				self.error('Unexpected symbol: ' + self.ch)
+
+
+Parser
+
+This is probably the most complex component of our compiler. Its task is to use tokens received from the lexical analyzer to form a kind of tree in which the hierarchy and relationships reflect the structure of the code. For example:
+
+
+
+A tree that is built by a parser is made up of nodes. A node has a type (IF, LESS, SET, VAR...), a value (if it is a number or a variable), and several child operand nodes (op1, op2, op3 in code). For if, they store the condition and then/else branches, for loops, the condition and the body of the loop.
+
+To describe the nodes, let's enter the Node class. Here's the code for the parser class and the Node class:
+
+
+This parser runs recursively, starting with the parse() method.
+First, he creates a "Program" node, the child node of which is the main program operator.
+
+Statements are formed in the statement() method. In this method, the first token is checked and depending on it, if/else, while, do/while, a compound statement (if it starts with a curly brace), or just a single semicolon-terminated statement is formed.
+
+When constructing operators, the methods expr() are used to get an expression and paren_expr() to get an expression in parentheses.
+
+Expressions are built from checks that are built from sums that consist of terms. Terms, in turn, consist of numbers, variables, and expressions in parentheses. In the house that Jack built.
+
+Such is the recursion. As you can see, the methods correspond to the concepts of the grammar described above.
+
+The output of the parse() method is an object of the Node class, which contains the tree of our program. This tree can now be converted to machine code.
+"if (a < 0) a = 5;"
+
+IF
++-LESS
+|  +-VAR(a)
+|  +-NUM(0)
++-SET
+  +-VAR(a)
+  +-NUM(5)
+class Node:
+	def __init__(self, kind, value = None, op1 = None, op2 = None, op3 = None):
+		self.kind = kind
+		self.value = value
+		self.op1 = op1
+		self.op2 = op2
+		self.op3 = op3
+
+class Parser:
+
+	VAR, CONST, ADD, SUB, LT, SET, IF1, IF2, WHILE, DO, EMPTY, SEQ, EXPR, PROG = range(14)
+
+	def __init__(self, lexer):
+		self.lexer = lexer
+
+	def error(self, msg):
+		print 'Parser error:', msg
+		sys.exit(1)
+
+	def term(self):
+		if self.lexer.sym == Lexer.ID:
+			n = Node(Parser.VAR, self.lexer.value)
+			self.lexer.next_tok()
+			return n
+		elif self.lexer.sym == Lexer.NUM:
+			n = Node(Parser.CONST, self.lexer.value)
+			self.lexer.next_tok()
+			return n
+		else:
+			return self.paren_expr()
+
+	def summa(self):
+		n = self.term()
+		while self.lexer.sym == Lexer.PLUS or self.lexer.sym == Lexer.MINUS:
+			if self.lexer.sym == Lexer.PLUS:
+				kind = Parser.ADD
+			else:
+				kind = Parser.SUB
+			self.lexer.next_tok()
+			n = Node(kind, op1 = n, op2 = self.term())
+		return n
+
+	def test(self):
+		n = self.summa()
+		if self.lexer.sym == Lexer.LESS:
+			self.lexer.next_tok()
+			n = Node(Parser.LT, op1 = n, op2 = self.summa())
+		return n
+
+	def expr(self):
+		if self.lexer.sym != Lexer.ID:
+			return self.test()
+		n = self.test()
+		if n.kind == Parser.VAR and self.lexer.sym == Lexer.EQUAL:
+			self.lexer.next_tok()
+			n = Node(Parser.SET, op1 = n, op2 = self.expr())
+		return n
+
+	def paren_expr(self):
+		if self.lexer.sym != Lexer.LPAR:
+			self.error('"(" expected')
+		self.lexer.next_tok()
+		n = self.expr()
+		if self.lexer.sym != Lexer.RPAR:
+			self.error('")" expected')
+		self.lexer.next_tok()
+		return n
+
+	def statement(self):
+		if self.lexer.sym == Lexer.IF:
+			n = Node(Parser.IF1)
+			self.lexer.next_tok()
+			n.op1 = self.paren_expr()
+			n.op2 = self.statement()
+			if self.lexer.sym == Lexer.ELSE:
+				n.kind = Parser.IF2
+				self.lexer.next_tok()
+				n.op3 = self.statement()
+		elif self.lexer.sym == Lexer.WHILE:
+			n = Node(Parser.WHILE)
+			self.lexer.next_tok()
+			n.op1 = self.paren_expr()
+			n.op2 = self.statement();
+		elif self.lexer.sym == Lexer.DO:
+			n = Node(Parser.DO)
+			self.lexer.next_tok()
+			n.op1 = self.statement()
+			if self.lexer.sym != Lexer.WHILE:
+				self.error('"while" expected')
+			self.lexer.next_tok()
+			n.op2 = self.paren_expr()
+			if self.lexer.sym != Lexer.SEMICOLON:
+				self.error('";" expected')
+		elif self.lexer.sym == Lexer.SEMICOLON:
+			n = Node(Parser.EMPTY)
+			self.lexer.next_tok()
+		elif self.lexer.sym == Lexer.LBRA:
+			n = Node(Parser.EMPTY)
+			self.lexer.next_tok()
+			while self.lexer.sym != Lexer.RBRA:
+				n = Node(Parser.SEQ, op1 = n, op2 = self.statement())
+			self.lexer.next_tok()
+		else:
+			n = Node(Parser.EXPR, op1 = self.expr())
+			if self.lexer.sym != Lexer.SEMICOLON:
+				self.error('";" expected')
+			self.lexer.next_tok()
+		return n
+
+	def parse(self):
+		self.lexer.next_tok()
+		node = Node(Parser.PROG, op1 = self.statement())
+		if (self.lexer.sym != Lexer.EOF):
+			self.error("Invalid statement syntax")
+		return node
+
+
+Computer code
+
+We will compile into a simple bytecode of our special virtual machine. The virtual machine will be stacked, because they are much simpler than registered ones. Here are its possible instructions:
+
+
+For example, the operators "a = 2; b = 5;" is converted to the following sequence of statements:
+
+
+The virtual machine code is very simple. It's all described in the run method:
+
+
+All that's left is to write the compiler itself, the code generator.
+FETCH x - push the value of variable x onto the stack
+STORE x - store the value from the top of the stack in variable x
+PUSH  n - push a number n onto the top of the stack
+POP     - remove a number from the top of the stack
+ADD     - add two numbers on the top of the stack
+SUB     - subtract two numbers on the top of the stack
+LT      - compare two number on the top of the stack
+          (a < b). The result is 0 or 1
+JZ    a - if the top of the stack is 0, jump to address a
+JNZ   a - if the top of the stack is not 0, jump to address a
+JMP   a - jump to address a
+HALT    - halt the program
+PUSH 2 STORE 0 PUSH 5 STORE 1
+IFETCH, ISTORE, IPUSH, IPOP, IADD, ISUB, ILT, JZ, JNZ, JMP, HALT = range(11)
+
+class VirtualMachine:
+
+	def run(self, program):
+		var = [0 for i in xrange(26)]
+		stack = []
+		pc = 0
+		while True:
+			op = program[pc]
+			if pc < len(program) - 1:
+				arg = program[pc+1]
+
+			if op == IFETCH: stack.append(var[arg]); pc += 2
+			elif op == ISTORE: var[arg] = stack.pop(); pc += 2
+			elif op == IPUSH: stack.append(arg); pc += 2
+			elif op == IPOP: stack.append(arg); stack.pop(); pc += 1
+			elif op == IADD: stack[-2] += stack[-1]; stack.pop(); pc += 1
+			elif op == ISUB: stack[-2] -= stack[-1]; stack.pop(); pc += 1
+			elif op == ILT:
+				if stack[-2] < stack[-1]:
+					stack[-2] = 1
+				else:
+					stack[-2] = 0
+				stack.pop(); pc += 1
+			elif op == JZ:
+				if stack.pop() == 0:
+					pc = arg
+				else:
+					pc += 2
+			elif op == JNZ:
+				if stack.pop() != 0:
+					pc = arg
+				else:
+					pc += 2
+			elif op == JMP: pc = arg;
+			elif op == HALT: break
+
+		print 'Execution finished.'
+		for i in xrange(26):
+			if var[i] != 0:
+				print '%c = %d' % (chr(i+ord('a')), var[i])
+
+
+Compiler
+
+The crown of our creation. Here's its source code:
+
+
+The gen() method adds a new byte (command or argument) to the program (a list of bytes).
+The compile() method assembles the entire program. In fact, this method recursively traverses the node tree. and generates the corresponding code for each type of node.
+
+Note the trick in conditional statements and loops. After JMP/JZ, first write 0, and when the branch itself is compiled and you know the address to which you need to go in order not to run this branch, change the value of 0 to the actual address.
+class Compiler:
+
+	program = []
+	pc = 0
+
+	def gen(self, command):
+		self.program.append(command)
+		self.pc = self.pc + 1
+
+	def compile(self, node):
+		if node.kind == Parser.VAR:
+			self.gen(IFETCH)
+			self.gen(node.value)
+		elif node.kind == Parser.CONST:
+			self.gen(IPUSH)
+			self.gen(node.value)
+		elif node.kind == Parser.ADD:
+			self.compile(node.op1)
+			self.compile(node.op2)
+			self.gen(IADD)
+		elif node.kind == Parser.SUB:
+			self.compile(node.op1)
+			self.compile(node.op2)
+			self.gen(ISUB)
+		elif node.kind == Parser.LT:
+			self.compile(node.op1)
+			self.compile(node.op2)
+			self.gen(ILT)
+		elif node.kind == Parser.SET:
+			self.compile(node.op2)
+			self.gen(ISTORE)
+			self.gen(node.op1.value)
+		elif node.kind == Parser.IF1:
+			self.compile(node.op1)
+			self.gen(JZ); addr = self.pc; self.gen(0);
+			self.compile(node.op2)
+			self.program[addr] = self.pc
+		elif node.kind == Parser.IF2:
+			self.compile(node.op1)
+			self.gen(JZ); addr1 = self.pc; self.gen(0)
+			self.compile(node.op2)
+			self.gen(JMP); addr2 = self.pc; self.gen(0)
+			self.program[addr1] = self.pc
+			self.compile(node.op3)
+			self.program[addr2] = self.pc
+		elif node.kind == Parser.WHILE:
+			addr1 = self.pc
+			self.compile(node.op1)
+			self.gen(JZ); addr2 = self.pc; self.gen(0)
+			self.compile(node.op2)
+			self.gen(JMP); self.gen(addr1);
+			self.program[addr2] = self.pc
+		elif node.kind == Parser.DO:
+			addr = self.pc
+			self.compile(node.op1)
+			self.compile(node.op2)
+			self.gen(JNZ);
+			self.gen(addr);
+		elif node.kind == Parser.SEQ:
+			self.compile(node.op1)
+			self.compile(node.op2)
+		elif node.kind == Parser.EXPR:
+			self.compile(node.op1);
+			self.gen(IPOP)
+		elif node.kind == Parser.PROG:
+			self.compile(node.op1);
+			self.gen(HALT)
+		return self.program
+
+
+
+Test
+
+Here is the full source of the compiler. I used a script to run and check (I had Lexer read from stdin):
+
+
+The machine gave answers that seemed to be correct.
+echo " i =	3;"  | ./cc.py
+echo " { a=3; b=5; }"  | ./cc.py
+echo " { a = 1; b = 2; c = a + b; }"  | ./cc.py
+echo " { a = 5; b = 2; c = a - b; }"  | ./cc.py
+echo " { a = 5; b = 2; c = b < a; }"  | ./cc.py
+echo " { a = 5; if (a < 10) a = 33; }"  | ./cc.py
+echo " { a = 5; if (10 < a) a = 33; else { a = 1; b = 2; } }"  | ./cc.py
+echo " { a = 10; do { a = a - 2;}  while (3 < a); }" | ./cc.py
+echo " { a = 1; b = 5; while (a < b) { a = a + 3; }}" | ./cc.py
+
+
+What's next?
+
+Our compiler has no uses. But I gained experience.
+I hope you want to write your own compiler even more. Then it is better to start with languages with a simple syntax, e.g. TinyBasic or PL/0.
+If you want to read the source code of other compilers, I advise you to pay attention to the work of Bellard (otcc), tinyc, tcc, smallC, lcc.
+
